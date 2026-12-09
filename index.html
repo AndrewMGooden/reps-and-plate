@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Reps &amp; Plate</title>
-<meta name="claude:search" content="A daily gym and nutrition tracker. It shows the workout scheduled for today, lets you tick off each set, runs a rest timer between sets, and times plank holds. A food tab logs meals against a calorie and macro target, with a searchable food list and a photo-based barcode scanner that remembers products you teach it. Similar to a workout logger combined with a calorie counting app.">
+<meta name="claude:search" content="A daily gym and nutrition tracker. It shows the workout scheduled for today, lets you tick off each set, runs a rest timer between sets, and times plank holds. A food tab logs meals against a calorie and macro target, with a searchable food list and a live camera barcode scanner that looks products up in an online food database and saves them for offline use. Similar to a workout logger combined with a calorie counting app.">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#0A0C0A">
 <meta name="mobile-web-app-capable" content="yes">
@@ -315,6 +315,17 @@ input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-
 .shot{width:100%;aspect-ratio:4/3;background:var(--card);border:1px dashed var(--line);border-radius:13px;
   display:grid;place-items:center;color:var(--faint);font-size:13.5px;text-align:center;padding:16px;margin-bottom:11px;overflow:hidden}
 .shot img{width:100%;height:100%;object-fit:cover}
+.cam{width:100%;aspect-ratio:4/3;background:var(--card);border:1px dashed var(--line);border-radius:13px;
+  margin-bottom:11px;overflow:hidden;position:relative;display:grid;place-items:center}
+.cam.live{border-style:solid;border-color:var(--amber-dim)}
+.cam video{width:100%;height:100%;object-fit:cover;display:none}
+.cam.live video{display:block}
+.camhint{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:16px;
+  color:var(--faint);font-size:13.5px;pointer-events:none;z-index:2}
+.cam.live .camhint{inset:auto 0 0 0;background:linear-gradient(transparent,rgba(0,0,0,.75));color:#fff;
+  padding:22px 12px 10px;font-size:12.5px}
+.cam.live::after{content:"";position:absolute;left:12%;right:12%;top:50%;height:2px;background:var(--amber);
+  box-shadow:0 0 12px var(--amber);z-index:1}
 .bad{color:var(--red);font-size:13px;margin:8px 0}
 </style>
 <div class="scrim" id="scrim"></div>
@@ -662,7 +673,7 @@ $("timerSkip").onclick=function(){endTimer(false);};
 var shOpen=false, pickMeal="Breakfast";
 function openSheet(title,html){$("shTitle").textContent=title;$("shBody").innerHTML=html;
   $("sheet").classList.add("up");$("scrim").classList.add("up");shOpen=true;}
-function closeSheet(){$("sheet").classList.remove("up");$("scrim").classList.remove("up");shOpen=false;}
+function closeSheet(){if(typeof stopScanner==="function")stopScanner();$("sheet").classList.remove("up");$("scrim").classList.remove("up");shOpen=false;}
 $("shClose").onclick=closeSheet;$("scrim").onclick=closeSheet;
 
 function guessMeal(){var h=new Date().getHours();return h<11?"Breakfast":h<16?"Lunch":h<21?"Dinner":"Snacks";}
@@ -734,49 +745,133 @@ function sheetCustom(pref){
 }
 
 /* ========== BARCODE ========== */
+var ZX_SRC="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js";
+var zxLoading=null, zxReader=null, camStream=null, bdLoop=null;
+
+function loadZXing(){
+  if(window.ZXing)return Promise.resolve(true);
+  if(zxLoading)return zxLoading;
+  zxLoading=new Promise(function(res){
+    var s=document.createElement("script");
+    s.src=ZX_SRC; s.async=true;
+    s.onload=function(){res(!!window.ZXing);};
+    s.onerror=function(){res(false);};
+    document.head.appendChild(s);
+  });
+  return zxLoading;
+}
+
+function stopScanner(){
+  if(bdLoop){cancelAnimationFrame(bdLoop);bdLoop=null;}
+  if(zxReader){try{zxReader.reset();}catch(e){}zxReader=null;}
+  if(camStream){try{camStream.getTracks().forEach(function(t){t.stop();});}catch(e){}camStream=null;}
+}
+
+/* Look a code up online, then fall back to anything already saved on this phone. */
+function lookupBarcode(code){
+  var saved=S.barcodes[code]||null;
+  if(!navigator.onLine)return Promise.resolve(saved);
+  var url="https://world.openfoodfacts.org/api/v2/product/"+encodeURIComponent(code)
+         +".json?fields=product_name,brands,nutriments,serving_size";
+  return fetch(url).then(function(r){return r.json();}).then(function(j){
+    if(!j||j.status!==1||!j.product)return saved;
+    var pr=j.product, n=pr.nutriments||{}, k100=n["energy-kcal_100g"];
+    if(k100===undefined||k100===null)return saved;
+    var nm=(pr.product_name||"").trim(),
+        br=pr.brands?String(pr.brands).split(",")[0].trim():"";
+    if(br&&nm.toLowerCase().indexOf(br.toLowerCase())<0)nm=nm?nm+" ("+br+")":br;
+    if(!nm)nm="Product "+code;
+    var g=100, unit="100 g", ss=pr.serving_size||"",
+        mm=ss.match(/([\d.]+)\s*(g|ml)/i);
+    if(mm){g=parseFloat(mm[1]);if(g>0&&g<2000){unit=ss.trim();}else{g=100;unit="100 g";}}
+    function per(key){var v=n[key+"_100g"];return typeof v==="number"?v*g/100:0;}
+    var f={n:nm,u:unit,k:Math.round(k100*g/100),
+           p:+per("proteins").toFixed(1),c:+per("carbohydrates").toFixed(1),f:+per("fat").toFixed(1)};
+    S.barcodes[code]=f; save();
+    return f;
+  }).catch(function(){return saved;});
+}
+
 function sheetScan(){
-  var sup=("BarcodeDetector" in window);
+  stopScanner();
   openSheet("Scan barcode",
-    '<div class="shot" id="shot">'+(sup?"Tap below, point your camera at the barcode and take the photo.":"Barcode reading isn’t supported in this browser — type the number instead.")+'</div>'
-    +(sup?'<input type="file" accept="image/*" capture="environment" id="camIn" style="display:none">'
-      +'<button class="cta" id="camGo">📷 Open camera</button>':"")
-    +'<div class="fld" style="margin-top:14px"><label>Or type the barcode number</label><input id="bcNum" inputmode="numeric" placeholder="e.g. 0123456789012"></div>'
+    '<div class="cam" id="camBox"><div class="camhint" id="camHint">Point the back of your phone at the barcode.</div>'
+    +'<video id="camVid" playsinline muted></video></div>'
+    +'<button class="cta" id="camGo">📷 Start camera</button>'
+    +'<div class="fld" style="margin-top:14px"><label>Or type the number under the barcode</label>'
+    +'<input id="bcNum" inputmode="numeric" placeholder="e.g. 5000112637922"></div>'
     +'<button class="ghost" id="bcGo">Look it up</button>'
-    +'<div class="note" style="margin-top:14px"><b>How this works:</b> lookups happen on your phone, so it works with no signal in the gym. A barcode you haven’t met yet asks you for the label once — after that it’s instant, forever.</div>'
-    +'<div id="bcMsg"></div>');
-  if(sup){
-    $("camGo").onclick=function(){$("camIn").click();};
-    $("camIn").onchange=function(){var fl=this.files&&this.files[0];if(!fl)return;decodeFile(fl);};
-  }
-  $("bcGo").onclick=function(){var v=$("bcNum").value.trim();if(v)resolveCode(v);};
-}
-function decodeFile(fl){
-  var url=URL.createObjectURL(fl);
-  $("shot").innerHTML='<img src="'+url+'" alt="">';
-  $("bcMsg").innerHTML='<div class="note">Reading…</div>';
-  var img=new Image();
-  img.onload=function(){
-    try{
-      var det=new window.BarcodeDetector();
-      det.detect(img).then(function(codes){
-        URL.revokeObjectURL(url);
-        if(codes&&codes.length)resolveCode(codes[0].rawValue);
-        else $("bcMsg").innerHTML='<div class="bad">No barcode found in that photo. Get closer, fill the frame, and keep it steady — or type the number above.</div>';
-      }).catch(function(){
-        $("bcMsg").innerHTML='<div class="bad">Could not read that image. Try the number instead.</div>';});
-    }catch(e){$("bcMsg").innerHTML='<div class="bad">Scanner unavailable here. Type the number instead.</div>';}
+    +'<div id="bcMsg"></div>'
+    +'<div class="note" style="margin-top:14px"><b>How this works:</b> the code is checked against the Open Food Facts database, '
+    +'which has most packaged products but is thin on Jamaican brands. Anything it finds is saved on your phone, so it works offline next time. '
+    +'If a product isn’t there, you type the label once and it’s yours for good.</div>');
+  $("camGo").onclick=startCamera;
+  $("bcGo").onclick=function(){
+    var v=$("bcNum").value.replace(/\D/g,"");
+    if(!v){$("bcMsg").innerHTML='<div class="bad">Type the digits printed under the barcode first.</div>';return;}
+    onCode(v);
   };
-  img.onerror=function(){$("bcMsg").innerHTML='<div class="bad">Could not open that photo.</div>';};
-  img.src=url;
 }
-function resolveCode(code){
-  var f=S.barcodes[code];
-  if(f){sheetQty(f);return;}
-  sheetCustom({code:code,u:"1 serving",n:""});
-  $("shTitle").textContent="New product";
-  var b=$("shBody");
-  b.insertAdjacentHTML("afterbegin",
-    '<div class="note" style="margin:0 0 12px"><b>Barcode '+esc(code)+'</b> isn’t in your list yet. Copy the numbers off the label once and it’s saved for good.</div>');
+
+function startCamera(){
+  var box=$("camBox"), vid=$("camVid"), hint=$("camHint"), btn=$("camGo");
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    $("bcMsg").innerHTML='<div class="bad">This browser won’t give the page a camera. Type the number instead.</div>';
+    return;
+  }
+  btn.textContent="Starting…"; btn.disabled=true;
+  navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}}}).then(function(st){
+    camStream=st; vid.srcObject=st; box.classList.add("live");
+    hint.textContent="Hold the barcode steady in the frame.";
+    btn.textContent="Stop camera";
+    btn.disabled=false;
+    btn.onclick=function(){stopScanner();sheetScan();};
+    return vid.play();
+  }).then(function(){
+    if("BarcodeDetector" in window){
+      var det=new window.BarcodeDetector();
+      var scan=function(){
+        if(!camStream)return;
+        det.detect(vid).then(function(codes){
+          if(codes&&codes.length){onCode(codes[0].rawValue);return;}
+          bdLoop=requestAnimationFrame(scan);
+        }).catch(function(){bdLoop=requestAnimationFrame(scan);});
+      };
+      bdLoop=requestAnimationFrame(scan);
+      return;
+    }
+    return loadZXing().then(function(ok){
+      if(!ok){
+        $("bcMsg").innerHTML='<div class="bad">Couldn’t load the barcode reader — you may be offline. Type the number instead.</div>';
+        return;
+      }
+      zxReader=new window.ZXing.BrowserMultiFormatReader();
+      zxReader.decodeFromVideoElement(vid,function(result){
+        if(result)onCode(result.getText());
+      });
+    });
+  }).catch(function(err){
+    btn.textContent="📷 Start camera"; btn.disabled=false;
+    var m=(err&&err.name==="NotAllowedError")
+      ? 'Camera permission was refused. Allow it in your browser settings, or type the number instead.'
+      : 'Could not open the camera. Type the number instead.';
+    $("bcMsg").innerHTML='<div class="bad">'+m+'</div>';
+  });
+}
+
+function onCode(code){
+  stopScanner();
+  if(navigator.vibrate)try{navigator.vibrate(60);}catch(e){}
+  openSheet("Barcode "+code,'<div class="note" style="margin:0">Looking it up…</div>');
+  lookupBarcode(code).then(function(f){
+    if(f){sheetQty(f);return;}
+    sheetCustom({code:code,u:"1 serving",n:""});
+    $("shTitle").textContent="New product";
+    $("shBody").insertAdjacentHTML("afterbegin",
+      '<div class="note" style="margin:0 0 12px"><b>Barcode '+esc(code)+'</b> isn’t in the database'
+      +(navigator.onLine?"":" and you’re offline")
+      +'. Copy the numbers off the label once and it’s saved for good.</div>');
+  });
 }
 </script>
 <script>

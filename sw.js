@@ -1,6 +1,6 @@
 /* Reps & Plate — offline app shell.
    Bump CACHE whenever the app files change, so phones pick up the new version. */
-var CACHE = "reps-plate-v2";
+var CACHE = "reps-plate-v3";
 var SHELL = [
   "./",
   "./index.html",

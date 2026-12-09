@@ -781,9 +781,15 @@ function lookupBarcode(code){
         br=pr.brands?String(pr.brands).split(",")[0].trim():"";
     if(br&&nm.toLowerCase().indexOf(br.toLowerCase())<0)nm=nm?nm+" ("+br+")":br;
     if(!nm)nm="Product "+code;
+    if(nm.length>46)nm=nm.slice(0,45).replace(/[\s,(]+$/,"")+"…";
     var g=100, unit="100 g", ss=pr.serving_size||"",
-        mm=ss.match(/([\d.]+)\s*(g|ml)/i);
-    if(mm){g=parseFloat(mm[1]);if(g>0&&g<2000){unit=ss.trim();}else{g=100;unit="100 g";}}
+        mm=ss.match(/([\d.]+)\s*(g|ml)\b/i);
+    if(mm){
+      var gv=parseFloat(mm[1]);
+      /* Serving strings are free text ("0.333 PACKAGE (52 g)"), so keep the
+         weight and drop the prose — a short honest label beats a tidy wrong one. */
+      if(gv>0&&gv<2000){g=gv;unit=(Math.round(gv*10)/10)+" "+mm[2].toLowerCase();}
+    }
     function per(key){var v=n[key+"_100g"];return typeof v==="number"?v*g/100:0;}
     var f={n:nm,u:unit,k:Math.round(k100*g/100),
            p:+per("proteins").toFixed(1),c:+per("carbohydrates").toFixed(1),f:+per("fat").toFixed(1)};

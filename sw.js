@@ -1,6 +1,6 @@
 /* Reps & Plate — offline app shell.
    Bump CACHE whenever the app files change, so phones pick up the new version. */
-var CACHE = "reps-plate-v3";
+var CACHE = "reps-plate-v4";
 var SHELL = [
   "./",
   "./index.html",
@@ -15,7 +15,11 @@ var SHELL = [
 self.addEventListener("install", function (e) {
   e.waitUntil(
     caches.open(CACHE)
-      .then(function (c) { return c.addAll(SHELL); })
+      .then(function (c) {
+        return Promise.all(SHELL.map(function (u) {
+          return c.add(new Request(u, { cache: "reload" }));
+        }));
+      })
       .then(function () { return self.skipWaiting(); })
   );
 });
@@ -40,8 +44,11 @@ self.addEventListener("fetch", function (e) {
   if (url.origin !== self.location.origin) return;
 
   if (req.mode === "navigate") {
+    /* Bypass the browser's HTTP cache for the page itself. GitHub Pages serves
+       index.html with a ten-minute max-age, so a plain fetch here can hand back
+       a stale app long after a new version shipped. */
     e.respondWith(
-      fetch(req)
+      fetch(new Request(req.url, { cache: "reload", credentials: "same-origin" }))
         .then(function (res) {
           var copy = res.clone();
           caches.open(CACHE).then(function (c) { c.put(req, copy); });
